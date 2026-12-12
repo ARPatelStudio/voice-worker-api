@@ -2,10 +2,13 @@
 
 FROM python:3.11-slim
 
-LABEL org.opencontainers.image.title="Universal Multi-Voice (EN + HI + Regional) Piper TTS & Multi-BGM Worker (512MB RAM Optimized)" \
-      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS + Multi-Track Streaming FFmpeg BGM microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+# Set to "false" via --build-arg if you only want English + Hindi for a smaller Docker image
+ARG INSTALL_REGIONAL_VOICES=true
 
-# Low-RAM, UTF-8 (Indian Scripts Safe) & Runtime Defaults (all overridable via platform env vars)
+LABEL org.opencontainers.image.title="Universal Pan-India (EN + HI + MR + TE + ML) Piper TTS & Multi-BGM Worker (512MB RAM Optimized)" \
+      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS (English, Hindi, Marathi, Telugu, Malayalam + Custom Models) + Streaming FFmpeg Multi-BGM microservice"
+
+# Low-RAM, UTF-8 (All Indian Unicode Scripts Safe) & Runtime Defaults (overridable via platform env vars)
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONIOENCODING=utf-8 \
@@ -44,25 +47,38 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Prepare plug-and-play directories for voices and BGM tracks
 RUN mkdir -p /app/models /app/bgm
 
-# Download 4 English Piper Voices (Medium ONNX models)
-RUN wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/lessac.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/lessac.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json?download=true"
+# 1. Download 4 English Piper Voices (Medium ONNX models)
+RUN wget -q --tries=3 --timeout=45 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/amy.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/amy.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/lessac.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/lessac.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/alan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/alan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json?download=true"
 
-# Download 2 Hindi Piper Voices (Male: pratham, Female: priyamvada)
-RUN wget -q --tries=3 --timeout=30 -O /app/models/pratham.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/pratham.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx.json?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx?download=true" && \
-    wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx.json?download=true"
+# 2. Download 3 Hindi Piper Voices (Male: pratham, rohan | Female: priyamvada)
+RUN wget -q --tries=3 --timeout=45 -O /app/models/pratham.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/pratham.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/priyamvada.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/priyamvada.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/rohan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=45 -O /app/models/rohan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx.json?download=true"
 
-# Default Royalty-Free Suspense Background Music (stored in /app/bgm/)
-# Tip: Add custom bgm/*.mp3 or models/*.onnx in your Git repo — COPY . . below merges them automatically!
-RUN wget -q --tries=3 --timeout=30 -O /app/bgm/suspense.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
+# 3. Download Verified Indian Regional Piper Voices (Marathi: mr_IN | Telugu: te_IN | Malayalam: ml_IN)
+# Tip: You can also drop any custom *.onnx + *.onnx.json inside your repo's models/ folder — COPY . . below auto-merges them!
+RUN if [ "$INSTALL_REGIONAL_VOICES" = "true" ]; then \
+      wget -q --tries=3 --timeout=45 -O /app/models/marathi.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/mr/mr_IN/google/medium/mr_IN-google-medium.onnx?download=true" && \
+      wget -q --tries=3 --timeout=45 -O /app/models/marathi.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/mr/mr_IN/google/medium/mr_IN-google-medium.onnx.json?download=true" && \
+      wget -q --tries=3 --timeout=45 -O /app/models/maya.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/te/te_IN/maya/medium/te_IN-maya-medium.onnx?download=true" && \
+      wget -q --tries=3 --timeout=45 -O /app/models/maya.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/te/te_IN/maya/medium/te_IN-maya-medium.onnx.json?download=true" && \
+      wget -q --tries=3 --timeout=45 -O /app/models/meera.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/ml/ml_IN/meera/medium/ml_IN-meera-medium.onnx?download=true" && \
+      wget -q --tries=3 --timeout=45 -O /app/models/meera.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/ml/ml_IN/meera/medium/ml_IN-meera-medium.onnx.json?download=true"; \
+    fi
+
+# 4. Default Royalty-Free Suspense Background Music (stored in /app/bgm/)
+# Tip: Add custom bgm/*.mp3 or bgm/*.ogg in your Git repo — COPY . . below merges them automatically!
+RUN wget -q --tries=3 --timeout=45 -O /app/bgm/suspense.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
 
 # Universal Boot Wrapper (dynamic PORT + optional self-ping + graceful tini shutdown)
 COPY --chmod=755 <<'EOF' /usr/local/bin/universal-entrypoint.sh
