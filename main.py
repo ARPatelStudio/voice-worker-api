@@ -1,4 +1,5 @@
 import gc
+import json
 import os
 import re
 import secrets
@@ -9,7 +10,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
@@ -19,7 +20,9 @@ from pydantic import BaseModel, Field
 # Configuration (Env Overridable)
 # =========================
 MODELS_DIR = Path(os.getenv("MODELS_DIR", "/app/models"))
-BGM_PATH = Path(os.getenv("BGM_PATH", "/app/suspense_bgm.ogg"))
+BGM_DIR = Path(os.getenv("BGM_DIR", "/app/bgm"))
+LEGACY_BGM_PATH = Path(os.getenv("BGM_PATH", "/app/suspense_bgm.ogg"))
+DEFAULT_BGM_TRACK = os.getenv("DEFAULT_BGM_TRACK", "suspense").strip().lower()
 WORK_ROOT = Path(os.getenv("VOICE_WORK_ROOT", "/tmp/voice_worker_jobs"))
 
 MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "1")))
@@ -31,7 +34,9 @@ PIPER_TIMEOUT_SECONDS = int(os.getenv("PIPER_TIMEOUT_SECONDS", "60"))
 FFMPEG_TIMEOUT_SECONDS = int(os.getenv("FFMPEG_TIMEOUT_SECONDS", "120"))
 API_KEY = os.getenv("API_KEY", "").strip()
 
-# Friendly aliases for Hindi & English voices
+SUPPORTED_BGM_EXTS = {".ogg", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".opus"}
+
+# Friendly voice aliases (auto-active only if target model exists)
 VOICE_ALIASES: dict[str, str] = {
     "hindi": "pratham",
     "hindi_male": "pratham",
@@ -42,32 +47,193 @@ VOICE_ALIASES: dict[str, str] = {
     "en_female": "amy",
 }
 
+# Language name -> ISO family prefix (enables plug-and-play regional routing when .onnx + .onnx.json are dropped in /app/models)
+LANGUAGE_NAME_TO_FAMILY: dict[str, str] = {
+    "english": "en",
+    "hindi": "hi",
+    "marathi": "mr",
+    "telugu": "te",
+    "malayalam": "ml",
+    "tamil": "ta",
+    "bengali": "bn",
+    "gujarati": "gu",
+    "kannada": "kn",
+    "punjabi": "pa",
+    "nepali": "ne",
+    "urdu": "ur",
+}
+
+# Genre/mood keywords -> preferred BGM track names (checked in order against /app/bgm/)
+BGM_GENRE_KEYWORDS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("horror", "scary", "ghost", "haunted", "creepy", "thriller"), ("horror", "scary", "dark", "suspense")),
+    (("romantic", "romance", "love", "heart"), ("romantic", "love", "soft", "emotional")),
+    (("comedy", "funny", "sitcom", "humor", "humour", "joke"), ("comedy", "funny", "upbeat", "happy")),
+    (("sci-fi", "scifi", "cyberpunk", "space", "future", "futuristic"), ("scifi", "sci_fi", "cyberpunk", "electronic", "suspense")),
+    (("drama", "family", "emotional", "sad", "heartbreak"), ("drama", "emotional", "sad", "piano")),
+    (("motivational", "motivation", "success", "inspire", "inspirational"), ("motivational", "inspirational", "epic", "upbeat")),
+    (("adventure", "wild west", "western", "action", "mystery"), ("adventure", "western", "action", "epic", "suspense")),
+]
+
+catalog_lock = threading.Lock()
 render_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
 stop_sweeper = threading.Event()
 
+MODELS: dict[str, str] = {}
+MODEL_DETAILS: dict[str, dict[str, str]] = {}
+BGM_TRACKS: dict[str, str] = {}
+
 
 # =========================
-# Dynamic Voice Discovery & Cleanup Helpers
+# Dynamic Discovery Helpers (Voices + BGM Tracks)
 # =========================
-def discover_models() -> dict[str, str]:
+def _read_model_metadata(onnx_file: Path) -> dict[str, str]:
+    meta: dict[str, str] = {
+        "language_code": "unknown",
+        "language_family": "unknown",
+        "language_name": "Unknown",
+    }
+    config_file = Path(f"{onnx_file}.json")
+    if not config_file.exists():
+        return meta
+
+    try:
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+        lang = raw.get("language") or {}
+        if isinstance(lang, dict):
+            code = str(lang.get("code") or "").strip()
+            family = str(lang.get("family") or (code.split("_")[0] if code else "")).strip().lower()
+            name = str(lang.get("name_english") or lang.get("name_native") or "").strip()
+            if code:
+                meta["language_code"] = code
+            if family:
+                meta["language_family"] = family
+            if name:
+                meta["language_name"] = name
+    except Exception:
+        pass
+    return meta
+
+
+def discover_models() -> tuple[dict[str, str], dict[str, dict[str, str]]]:
     models: dict[str, str] = {}
+    details: dict[str, dict[str, str]] = {}
     if MODELS_DIR.exists():
         for onnx_file in sorted(MODELS_DIR.glob("*.onnx")):
-            models[onnx_file.stem.lower()] = str(onnx_file)
-    return models
+            key = onnx_file.stem.lower()
+            models[key] = str(onnx_file)
+            details[key] = _read_model_metadata(onnx_file)
+    return models, details
 
 
-MODELS: dict[str, str] = discover_models()
+def discover_bgm_tracks() -> dict[str, str]:
+    tracks: dict[str, str] = {}
+    if BGM_DIR.exists():
+        for audio_file in sorted(BGM_DIR.iterdir()):
+            if audio_file.is_file() and audio_file.suffix.lower() in SUPPORTED_BGM_EXTS:
+                key = audio_file.stem.lower()
+                tracks[key] = str(audio_file)
+
+    # Backward compatibility with legacy single BGM_PATH
+    if LEGACY_BGM_PATH.exists() and LEGACY_BGM_PATH.is_file():
+        legacy_key = LEGACY_BGM_PATH.stem.lower()
+        if legacy_key == "suspense_bgm":
+            tracks.setdefault("suspense", str(LEGACY_BGM_PATH))
+        else:
+            tracks.setdefault(legacy_key, str(LEGACY_BGM_PATH))
+
+    return tracks
 
 
-def resolve_voice_key(requested: str, fallback: str) -> str:
+def refresh_catalogs() -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+    models, details = discover_models()
+    bgm_tracks = discover_bgm_tracks()
+    with catalog_lock:
+        MODELS.clear()
+        MODELS.update(models)
+        MODEL_DETAILS.clear()
+        MODEL_DETAILS.update(details)
+        BGM_TRACKS.clear()
+        BGM_TRACKS.update(bgm_tracks)
+        return dict(MODELS), dict(MODEL_DETAILS), dict(BGM_TRACKS)
+
+
+def get_catalogs_snapshot() -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+    with catalog_lock:
+        return dict(MODELS), dict(MODEL_DETAILS), dict(BGM_TRACKS)
+
+
+def resolve_voice_key(
+    requested: str,
+    fallback: str,
+    models: dict[str, str],
+    details: dict[str, dict[str, str]],
+) -> str:
     raw = requested.strip().lower()
+    if not raw:
+        return fallback
+
+    # 1. Direct filename match or explicit alias
     mapped = VOICE_ALIASES.get(raw, raw)
-    if mapped in MODELS:
+    if mapped in models:
         return mapped
+
+    # 2. Match by regional language name or ISO code (e.g. "marathi", "mr", "mr_in", "telugu", "te")
+    target_family = LANGUAGE_NAME_TO_FAMILY.get(raw, raw.split("_")[0].split("-")[0])
+    for voice_name, meta in details.items():
+        if meta.get("language_code", "").lower() == raw or meta.get("language_family", "").lower() == target_family:
+            return voice_name
+
+    # 3. Partial name match (e.g. "pratham" inside "hi_in-pratham-medium")
+    for voice_name in models:
+        if raw in voice_name:
+            return voice_name
+
     return fallback
 
 
+def resolve_bgm_track(
+    requested_track: Optional[str],
+    bgm_tracks: dict[str, str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Returns (track_name, file_path) or (None, None) if disabled/unavailable."""
+    if not bgm_tracks:
+        return None, None
+
+    raw = (requested_track or "").strip().lower()
+    if raw in {"none", "off", "false", "no"}:
+        return None, None
+
+    # 1. Exact stem match (e.g. "comedy", "horror", "romantic", "suspense")
+    if raw and raw != "auto":
+        if raw in bgm_tracks:
+            return raw, bgm_tracks[raw]
+
+        # 2. Direct substring match against available filenames in /app/bgm/
+        for name, path in bgm_tracks.items():
+            if name in raw or raw in name:
+                return name, path
+
+        # 3. Smart genre/mood keyword mapping (works directly with n8n Topic Selector genres)
+        for triggers, candidates in BGM_GENRE_KEYWORDS:
+            if any(trigger in raw for trigger in triggers):
+                for candidate in candidates:
+                    if candidate in bgm_tracks:
+                        return candidate, bgm_tracks[candidate]
+                    for name, path in bgm_tracks.items():
+                        if candidate in name:
+                            return name, path
+
+    # 4. Graceful fallback to default track (or first available track)
+    if DEFAULT_BGM_TRACK in bgm_tracks:
+        return DEFAULT_BGM_TRACK, bgm_tracks[DEFAULT_BGM_TRACK]
+
+    first_name = next(iter(bgm_tracks))
+    return first_name, bgm_tracks[first_name]
+
+
+# =========================
+# Cleanup & Text Helpers
+# =========================
 def safe_remove_path(path: str | Path) -> None:
     try:
         target = Path(path)
@@ -80,7 +246,7 @@ def safe_remove_path(path: str | Path) -> None:
 
 
 def sanitize_spoken_text(raw_text: str) -> str:
-    # Preserves Unicode scripts (including Hindi Devanagari) while removing ASCII control bytes
+    # Preserves Unicode scripts (Hindi, Marathi, Telugu, Malayalam, Tamil, etc.) while removing control chars
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", raw_text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:MAX_LINE_CHARS]
@@ -109,13 +275,13 @@ def sweeper_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global MODELS
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     for child in WORK_ROOT.iterdir():
         safe_remove_path(child)
 
-    MODELS = discover_models()
-    print(f"✅ Loaded Piper voices: {list(MODELS.keys())}")
+    models, _, bgm_tracks = refresh_catalogs()
+    print(f"✅ Loaded Piper voices ({len(models)}): {list(models.keys())}")
+    print(f"🎵 Loaded BGM tracks ({len(bgm_tracks)}): {list(bgm_tracks.keys())}")
 
     sweeper_thread = threading.Thread(target=sweeper_loop, daemon=True)
     sweeper_thread.start()
@@ -126,8 +292,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Universal Multi-Voice (EN + HI) TTS & BGM Microservice",
-    version="5.1.0",
+    title="Universal Multi-Voice (EN + HI + Regional) & Multi-BGM Microservice",
+    version="6.0.0",
     lifespan=lifespan,
 )
 
@@ -151,14 +317,14 @@ def verify_optional_api_key(
 
 
 # =========================
-# Request Schemas (Backward-Compatible + Universal)
+# Request Schemas (Backward-Compatible + Multi-BGM + Regional)
 # =========================
 class DialogueLine(BaseModel):
     voice: str = Field(
         default="ryan",
-        description="Voice name: EN ('ryan', 'amy', 'lessac', 'alan') or HI ('pratham', 'priyamvada', 'hindi_male', 'hindi_female')",
+        description="Voice name, alias, or language (e.g. 'ryan', 'amy', 'pratham', 'priyamvada', 'marathi', or any .onnx stem in /app/models)",
     )
-    text: str = Field(..., min_length=1, description="Text to speak (use Devanagari script for Hindi voices)")
+    text: str = Field(..., min_length=1, description="Text to speak (use native Unicode script for Indian voices)")
 
 
 class TTSRequest(BaseModel):
@@ -172,6 +338,10 @@ class TTSRequest(BaseModel):
     )
     voice: str = Field(default="ryan", description="Default voice fallback")
     add_bgm: bool = Field(default=True, description="Whether to mix background music")
+    bgm_track: Optional[str] = Field(
+        default=None,
+        description="BGM track name in /app/bgm/ (e.g. 'suspense', 'horror', 'comedy', 'romantic', 'none') or genre string",
+    )
     bgm_volume_db: float = Field(default=-14.0, ge=-40.0, le=0.0, description="BGM volume adjustment in dB")
     pause_ms: int = Field(default=300, ge=0, le=3000, description="Silence pause between lines in milliseconds")
     output_format: Literal["wav", "mp3"] = Field(default="wav", description="Output audio format: wav or mp3")
@@ -206,36 +376,69 @@ def normalize_segment(raw_wav: Path, norm_wav: Path, pause_ms: int) -> None:
 # =========================
 @app.get("/")
 def root():
+    models, details, bgm_tracks = get_catalogs_snapshot()
     return {
         "status": "ok",
         "service": "universal-voice-worker",
-        "voices": list(MODELS.keys()),
-        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in MODELS},
-        "bgm_available": BGM_PATH.exists(),
+        "voices": list(models.keys()),
+        "voice_details": details,
+        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in models},
+        "bgm_tracks": list(bgm_tracks.keys()),
+        "default_bgm_track": DEFAULT_BGM_TRACK,
+        "bgm_available": bool(bgm_tracks),
     }
 
 
 @app.get("/health")
 def health_check():
+    models, _, bgm_tracks = get_catalogs_snapshot()
     return {
         "status": "ok",
-        "message": "Multi-Voice (EN + HI) & BGM Studio is Ready!",
-        "voices": list(MODELS.keys()),
+        "message": "Universal Multi-Voice & Multi-BGM Studio is Ready!",
+        "voices": list(models.keys()),
+        "bgm_tracks": list(bgm_tracks.keys()),
     }
 
 
 @app.get("/voices")
 def list_voices():
+    models, details, bgm_tracks = refresh_catalogs()
     return {
-        "voices": list(MODELS.keys()),
-        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in MODELS},
-        "bgm_available": BGM_PATH.exists(),
+        "models_dir": str(MODELS_DIR),
+        "voices": list(models.keys()),
+        "details": details,
+        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in models},
+        "bgm_tracks": list(bgm_tracks.keys()),
+    }
+
+
+@app.get("/bgm")
+def list_bgm():
+    _, _, bgm_tracks = refresh_catalogs()
+    return {
+        "bgm_dir": str(BGM_DIR),
+        "default_track": DEFAULT_BGM_TRACK,
+        "tracks": list(bgm_tracks.keys()),
+        "count": len(bgm_tracks),
     }
 
 
 @app.post("/generate-audio", dependencies=[Depends(verify_optional_api_key)])
 def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
-    if not MODELS:
+    models, details, bgm_tracks = get_catalogs_snapshot()
+
+    # On-demand rescan if a newly mounted voice or BGM track isn't in cache yet
+    requested_voices = {line.voice.strip().lower() for line in (request.dialogues or [])}
+    if request.voice:
+        requested_voices.add(request.voice.strip().lower())
+    missing_voice = any(v not in models and VOICE_ALIASES.get(v, v) not in models for v in requested_voices if v)
+    req_bgm = (request.bgm_track or "").strip().lower()
+    missing_bgm = bool(req_bgm and req_bgm not in {"none", "off", "false", "no", "auto"} and req_bgm not in bgm_tracks)
+
+    if not models or missing_voice or missing_bgm:
+        models, details, bgm_tracks = refresh_catalogs()
+
+    if not models:
         raise HTTPException(status_code=500, detail="No Piper ONNX voice models found in MODELS_DIR.")
 
     # Support both multi-line dialogues (n8n) and single-text universal requests
@@ -257,8 +460,14 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
     job_dir = WORK_ROOT / f"job_{session_id}"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    default_model = next(iter(MODELS))
-    fallback_voice = resolve_voice_key(request.voice, default_model)
+    default_model = "ryan" if "ryan" in models else next(iter(models))
+    fallback_voice = resolve_voice_key(request.voice, default_model, models, details)
+    selected_bgm_name: Optional[str] = None
+    selected_bgm_path: Optional[str] = None
+
+    if request.add_bgm:
+        selected_bgm_name, selected_bgm_path = resolve_bgm_track(request.bgm_track, bgm_tracks)
+
     piper_env = {
         **os.environ,
         "OMP_NUM_THREADS": "1",
@@ -267,9 +476,14 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
         "LC_ALL": "C.UTF-8",
     }
 
+    used_voices: list[str] = []
+
     try:
         with render_semaphore:
-            print(f"🚀 [{session_id[:8]}] Processing script: {len(lines)} lines (BGM={request.add_bgm})")
+            print(
+                f"🚀 [{session_id[:8]}] Script: {len(lines)} lines | "
+                f"BGM: {selected_bgm_name or 'off'} ({request.bgm_volume_db} dB)"
+            )
 
             normalized_files: list[Path] = []
 
@@ -279,8 +493,11 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
                 if not clean_text:
                     continue
 
-                voice_key = resolve_voice_key(line.voice, fallback_voice)
-                model_path = MODELS[voice_key]
+                voice_key = resolve_voice_key(line.voice, fallback_voice, models, details)
+                if voice_key not in used_voices:
+                    used_voices.append(voice_key)
+
+                model_path = models[voice_key]
                 raw_wav = job_dir / f"raw_{idx:04d}.wav"
                 norm_wav = job_dir / f"norm_{idx:04d}.wav"
 
@@ -305,7 +522,7 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
             if not normalized_files:
                 raise HTTPException(status_code=400, detail="No valid non-empty dialogue text to synthesize.")
 
-            # 2. Stream-copy concat all normalized dialogue segments (very low CPU & RAM)
+            # 2. Stream-copy concat all normalized dialogue segments (low CPU & RAM)
             merged_voice = job_dir / "merged_voice.wav"
             if len(normalized_files) == 1:
                 shutil.move(str(normalized_files[0]), str(merged_voice))
@@ -327,21 +544,20 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
                 for seg in normalized_files:
                     safe_remove_path(seg)
 
-            # 3. Mix looped BGM via streaming FFmpeg (or finalize output format directly)
+            # 3. Mix looped custom BGM via streaming FFmpeg (normalizes any BGM format to 44.1kHz stereo)
             ext = request.output_format
             final_output = job_dir / f"movie_mix_{session_id[:8]}.{ext}"
-            use_bgm = bool(request.add_bgm and BGM_PATH.exists())
 
-            if use_bgm:
-                print(f"🎵 [{session_id[:8]}] Streaming BGM mix ({request.bgm_volume_db} dB)...")
+            if selected_bgm_path and os.path.exists(selected_bgm_path):
+                print(f"🎵 [{session_id[:8]}] Streaming BGM mix: {selected_bgm_name} ({request.bgm_volume_db} dB)...")
                 filter_complex = (
-                    f"[1:a]volume={request.bgm_volume_db}dB[bgm];"
+                    f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={request.bgm_volume_db}dB[bgm];"
                     f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
                 )
                 mix_cmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", str(merged_voice),
-                    "-stream_loop", "-1", "-i", str(BGM_PATH),
+                    "-stream_loop", "-1", "-i", selected_bgm_path,
                     "-filter_complex", filter_complex,
                     "-map", "[out]",
                     "-ar", "44100", "-ac", "2",
@@ -370,15 +586,19 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
         if not final_output.exists() or final_output.stat().st_size == 0:
             raise RuntimeError("Final audio output file was empty.")
 
-        # Delete entire job folder cleanly after FileResponse finishes streaming
         background_tasks.add_task(safe_remove_path, job_dir)
         gc.collect()
 
         media_type = "audio/mpeg" if ext == "mp3" else "audio/wav"
+        response_headers = {
+            "X-BGM-Track": selected_bgm_name or "none",
+            "X-Voices-Used": ",".join(used_voices),
+        }
         return FileResponse(
             path=str(final_output),
             media_type=media_type,
             filename=final_output.name,
+            headers=response_headers,
         )
 
     except HTTPException:
