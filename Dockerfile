@@ -1,9 +1,33 @@
-# Python 3.11-slim for better performance
+# syntax=docker/dockerfile:1
+
 FROM python:3.11-slim
 
-# Install wget aur ffmpeg (Audio jodne ke liye zaroori)
+LABEL org.opencontainers.image.title="Universal Multi-Voice Piper TTS + BGM Worker (512MB RAM Optimized)" \
+      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS + Streaming FFmpeg microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+
+# Low-RAM & Runtime Defaults (all overridable via platform env vars)
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    PORT=10000 \
+    MODELS_DIR=/app/models \
+    BGM_PATH=/app/suspense_bgm.ogg \
+    VOICE_WORK_ROOT=/tmp/voice_worker_jobs \
+    MAX_CONCURRENT_JOBS=1 \
+    JOB_TTL_SECONDS=1800 \
+    # Keep false on Render Free Tier so worker sleeps when idle (n8n wakes it up before use)
+    ENABLE_SELF_PING=false \
+    SELF_PING_INTERVAL=600
+
+# System dependencies: wget (downloads/healthcheck), ffmpeg (streaming mix), tini (PID 1 reaper)
 RUN apt-get update && \
-    apt-get install -y wget ffmpeg && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      wget \
+      ffmpeg \
+      tini && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -12,24 +36,79 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Create models directory
-RUN mkdir -p /app/models
+# Download 4 Piper Voices (Medium ONNX models)
+RUN mkdir -p /app/models && \
+    wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/lessac.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/lessac.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json?download=true"
 
-# Download 4 Voices
-RUN wget -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true"
-RUN wget -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true"
-RUN wget -O /app/models/amy.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true"
-RUN wget -O /app/models/amy.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true"
-RUN wget -O /app/models/lessac.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx?download=true"
-RUN wget -O /app/models/lessac.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true"
-RUN wget -O /app/models/alan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx?download=true"
-RUN wget -O /app/models/alan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json?download=true"
+# Royalty-Free Suspense Background Music
+RUN wget -q --tries=3 --timeout=30 -O /app/suspense_bgm.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
 
-# 🎵 NAYA FIX: Working Download link for Royalty-Free Suspense Background Music
-RUN wget -O /app/suspense_bgm.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
+# Universal Boot Wrapper (dynamic PORT + optional self-ping + graceful tini shutdown)
+COPY --chmod=755 <<'EOF' /usr/local/bin/universal-entrypoint.sh
+#!/bin/sh
+set -eu
 
-# Copy the application code
+TARGET_PORT="${PORT:-10000}"
+
+# Optional Lightweight Self-Ping Loop (disabled by default to save Free Tier hours)
+if [ "${ENABLE_SELF_PING:-false}" = "true" ]; then
+  PUBLIC_URL="${PUBLIC_BASE_URL:-}"
+  if [ -z "$PUBLIC_URL" ]; then
+    if [ -n "${RENDER_EXTERNAL_URL:-}" ]; then
+      PUBLIC_URL="${RENDER_EXTERNAL_URL%/}"
+    elif [ -n "${RAILWAY_PUBLIC_DOMAIN:-}" ]; then
+      PUBLIC_URL="https://${RAILWAY_PUBLIC_DOMAIN%/}"
+    elif [ -n "${KOYEB_PUBLIC_DOMAIN:-}" ]; then
+      PUBLIC_URL="https://${KOYEB_PUBLIC_DOMAIN%/}"
+    elif [ -n "${FLY_APP_NAME:-}" ]; then
+      PUBLIC_URL="https://${FLY_APP_NAME}.fly.dev"
+    fi
+  fi
+
+  case "$PUBLIC_URL" in
+    https://*)
+      INTERVAL="${SELF_PING_INTERVAL:-600}"
+      case "$INTERVAL" in
+        ""|*[!0-9]*) INTERVAL=600 ;;
+      esac
+      if [ "$INTERVAL" -lt 60 ]; then INTERVAL=60; fi
+      PING_URL="${PUBLIC_URL%/}/health"
+
+      (
+        set +e
+        while true; do
+          sleep "$INTERVAL"
+          wget -qO /dev/null -T 10 "$PING_URL" 2>/dev/null || true
+        done
+      ) &
+      ;;
+  esac
+fi
+
+if [ "$$" -eq 1 ] && command -v tini >/dev/null 2>&1; then
+  exec tini -- uvicorn main:app --host 0.0.0.0 --port "$TARGET_PORT" --workers 1 --timeout-keep-alive 30
+else
+  exec uvicorn main:app --host 0.0.0.0 --port "$TARGET_PORT" --workers 1 --timeout-keep-alive 30
+fi
+EOF
+
+# Copy application code & switch to non-root user
 COPY . .
+RUN useradd --create-home --uid 10001 appuser && \
+    chown -R appuser:appuser /app
 
-# Start the server
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "10000"]
+USER appuser
+
+EXPOSE 10000
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+  CMD sh -c 'wget -qO- "http://127.0.0.1:${PORT:-10000}/health" >/dev/null || exit 1'
+
+ENTRYPOINT ["/usr/local/bin/universal-entrypoint.sh"]
