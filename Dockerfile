@@ -2,12 +2,15 @@
 
 FROM python:3.11-slim
 
-LABEL org.opencontainers.image.title="Universal Multi-Voice Piper TTS + BGM Worker (512MB RAM Optimized)" \
-      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS + Streaming FFmpeg microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+LABEL org.opencontainers.image.title="Universal Multi-Voice English + Hindi Piper TTS & BGM Worker (512MB RAM Optimized)" \
+      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS (EN + HI) + Streaming FFmpeg microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
 
-# Low-RAM & Runtime Defaults (all overridable via platform env vars)
+# Low-RAM, UTF-8 (Devanagari Hindi Safe) & Runtime Defaults (all overridable via platform env vars)
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONIOENCODING=utf-8 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
     MALLOC_ARENA_MAX=2 \
     OMP_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
@@ -36,7 +39,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Download 4 Piper Voices (Medium ONNX models)
+# Download 4 English Piper Voices (Medium ONNX models)
 RUN mkdir -p /app/models && \
     wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true" && \
@@ -46,6 +49,12 @@ RUN mkdir -p /app/models && \
     wget -q --tries=3 --timeout=30 -O /app/models/lessac.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/alan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json?download=true"
+
+# Download 2 Hindi Piper Voices (Male: pratham, Female: priyamvada)
+RUN wget -q --tries=3 --timeout=30 -O /app/models/pratham.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/pratham.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx.json?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx?download=true" && \
+    wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx.json?download=true"
 
 # Royalty-Free Suspense Background Music
 RUN wget -q --tries=3 --timeout=30 -O /app/suspense_bgm.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
