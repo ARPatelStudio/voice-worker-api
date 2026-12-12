@@ -36,18 +36,27 @@ API_KEY = os.getenv("API_KEY", "").strip()
 
 SUPPORTED_BGM_EXTS = {".ogg", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".opus"}
 
-# Friendly voice aliases (auto-active only if target model exists)
+# Friendly voice aliases (auto-active only if target model exists in /app/models)
 VOICE_ALIASES: dict[str, str] = {
     "hindi": "pratham",
     "hindi_male": "pratham",
     "hi_male": "pratham",
+    "hindi_rohan": "rohan",
     "hindi_female": "priyamvada",
     "hi_female": "priyamvada",
+    "marathi": "marathi",
+    "mr_in": "marathi",
+    "telugu": "maya",
+    "telugu_female": "maya",
+    "te_in": "maya",
+    "malayalam": "meera",
+    "malayalam_female": "meera",
+    "ml_in": "meera",
     "en_male": "ryan",
     "en_female": "amy",
 }
 
-# Language name -> ISO family prefix (enables plug-and-play regional routing when .onnx + .onnx.json are dropped in /app/models)
+# Language name -> ISO family prefix (enables plug-and-play regional routing when any .onnx + .onnx.json are dropped in /app/models)
 LANGUAGE_NAME_TO_FAMILY: dict[str, str] = {
     "english": "en",
     "hindi": "hi",
@@ -79,18 +88,19 @@ render_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
 stop_sweeper = threading.Event()
 
 MODELS: dict[str, str] = {}
-MODEL_DETAILS: dict[str, dict[str, str]] = {}
+MODEL_DETAILS: dict[str, dict[str, Any]] = {}
 BGM_TRACKS: dict[str, str] = {}
 
 
 # =========================
 # Dynamic Discovery Helpers (Voices + BGM Tracks)
 # =========================
-def _read_model_metadata(onnx_file: Path) -> dict[str, str]:
-    meta: dict[str, str] = {
+def _read_model_metadata(onnx_file: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = {
         "language_code": "unknown",
         "language_family": "unknown",
         "language_name": "Unknown",
+        "num_speakers": 1,
     }
     config_file = Path(f"{onnx_file}.json")
     if not config_file.exists():
@@ -109,16 +119,30 @@ def _read_model_metadata(onnx_file: Path) -> dict[str, str]:
                 meta["language_family"] = family
             if name:
                 meta["language_name"] = name
+
+        # Fallback to espeak voice code when language block is minimal
+        if meta["language_family"] == "unknown":
+            espeak_voice = str((raw.get("espeak") or {}).get("voice") or "").strip().lower()
+            if espeak_voice:
+                meta["language_family"] = espeak_voice.split("-")[0].split("_")[0]
+
+        num_speakers = raw.get("num_speakers")
+        if isinstance(num_speakers, int) and num_speakers >= 1:
+            meta["num_speakers"] = num_speakers
     except Exception:
         pass
     return meta
 
 
-def discover_models() -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+def discover_models() -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     models: dict[str, str] = {}
-    details: dict[str, dict[str, str]] = {}
+    details: dict[str, dict[str, Any]] = {}
     if MODELS_DIR.exists():
         for onnx_file in sorted(MODELS_DIR.glob("*.onnx")):
+            # Require companion .onnx.json to prevent broken Piper runs
+            if not Path(f"{onnx_file}.json").exists():
+                print(f"⚠️ Skipping {onnx_file.name}: missing {onnx_file.name}.json")
+                continue
             key = onnx_file.stem.lower()
             models[key] = str(onnx_file)
             details[key] = _read_model_metadata(onnx_file)
@@ -144,7 +168,7 @@ def discover_bgm_tracks() -> dict[str, str]:
     return tracks
 
 
-def refresh_catalogs() -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+def refresh_catalogs() -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, str]]:
     models, details = discover_models()
     bgm_tracks = discover_bgm_tracks()
     with catalog_lock:
@@ -157,7 +181,7 @@ def refresh_catalogs() -> tuple[dict[str, str], dict[str, dict[str, str]], dict[
         return dict(MODELS), dict(MODEL_DETAILS), dict(BGM_TRACKS)
 
 
-def get_catalogs_snapshot() -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+def get_catalogs_snapshot() -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, str]]:
     with catalog_lock:
         return dict(MODELS), dict(MODEL_DETAILS), dict(BGM_TRACKS)
 
@@ -166,7 +190,7 @@ def resolve_voice_key(
     requested: str,
     fallback: str,
     models: dict[str, str],
-    details: dict[str, dict[str, str]],
+    details: dict[str, dict[str, Any]],
 ) -> str:
     raw = requested.strip().lower()
     if not raw:
@@ -177,10 +201,10 @@ def resolve_voice_key(
     if mapped in models:
         return mapped
 
-    # 2. Match by regional language name or ISO code (e.g. "marathi", "mr", "mr_in", "telugu", "te")
+    # 2. Match by regional language name or ISO code (e.g. "marathi", "mr", "mr_in", "telugu", "te", "malayalam", "ml")
     target_family = LANGUAGE_NAME_TO_FAMILY.get(raw, raw.split("_")[0].split("-")[0])
     for voice_name, meta in details.items():
-        if meta.get("language_code", "").lower() == raw or meta.get("language_family", "").lower() == target_family:
+        if str(meta.get("language_code", "")).lower() == raw or str(meta.get("language_family", "")).lower() == target_family:
             return voice_name
 
     # 3. Partial name match (e.g. "pratham" inside "hi_in-pratham-medium")
@@ -246,7 +270,7 @@ def safe_remove_path(path: str | Path) -> None:
 
 
 def sanitize_spoken_text(raw_text: str) -> str:
-    # Preserves Unicode scripts (Hindi, Marathi, Telugu, Malayalam, Tamil, etc.) while removing control chars
+    # Preserves all Indian Unicode scripts (Devanagari, Telugu, Malayalam, Tamil, Bengali, etc.)
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", raw_text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:MAX_LINE_CHARS]
@@ -292,8 +316,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Universal Multi-Voice (EN + HI + Regional) & Multi-BGM Microservice",
-    version="6.0.0",
+    title="Universal Pan-India Multi-Voice (EN + HI + MR + TE + ML) & Multi-BGM Microservice",
+    version="6.1.0",
     lifespan=lifespan,
 )
 
@@ -317,14 +341,19 @@ def verify_optional_api_key(
 
 
 # =========================
-# Request Schemas (Backward-Compatible + Multi-BGM + Regional)
+# Request Schemas (Backward-Compatible + Pan-India Regional + Multi-Speaker + Multi-BGM)
 # =========================
 class DialogueLine(BaseModel):
     voice: str = Field(
         default="ryan",
-        description="Voice name, alias, or language (e.g. 'ryan', 'amy', 'pratham', 'priyamvada', 'marathi', or any .onnx stem in /app/models)",
+        description="Voice name, alias, or language (e.g. 'ryan', 'amy', 'pratham', 'priyamvada', 'rohan', 'marathi', 'maya'/'telugu', 'meera'/'malayalam', or any .onnx in /app/models)",
     )
     text: str = Field(..., min_length=1, description="Text to speak (use native Unicode script for Indian voices)")
+    speaker: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional speaker ID for multi-speaker Piper models (ignored on single-speaker voices)",
+    )
 
 
 class TTSRequest(BaseModel):
@@ -337,6 +366,7 @@ class TTSRequest(BaseModel):
         description="Optional single-string fallback if dialogues list is omitted",
     )
     voice: str = Field(default="ryan", description="Default voice fallback")
+    speaker: Optional[int] = Field(default=None, ge=0, description="Optional default speaker ID for single-text fallback")
     add_bgm: bool = Field(default=True, description="Whether to mix background music")
     bgm_track: Optional[str] = Field(
         default=None,
@@ -394,7 +424,7 @@ def health_check():
     models, _, bgm_tracks = get_catalogs_snapshot()
     return {
         "status": "ok",
-        "message": "Universal Multi-Voice & Multi-BGM Studio is Ready!",
+        "message": "Universal Pan-India Multi-Voice & Multi-BGM Studio is Ready!",
         "voices": list(models.keys()),
         "bgm_tracks": list(bgm_tracks.keys()),
     }
@@ -405,6 +435,7 @@ def list_voices():
     models, details, bgm_tracks = refresh_catalogs()
     return {
         "models_dir": str(MODELS_DIR),
+        "count": len(models),
         "voices": list(models.keys()),
         "details": details,
         "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in models},
@@ -427,7 +458,7 @@ def list_bgm():
 def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
     models, details, bgm_tracks = get_catalogs_snapshot()
 
-    # On-demand rescan if a newly mounted voice or BGM track isn't in cache yet
+    # On-demand rescan if a newly added voice or BGM track isn't in cache yet
     requested_voices = {line.voice.strip().lower() for line in (request.dialogues or [])}
     if request.voice:
         requested_voices.add(request.voice.strip().lower())
@@ -446,7 +477,7 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
     if request.dialogues:
         lines = request.dialogues
     elif request.text and request.text.strip():
-        lines = [DialogueLine(voice=request.voice, text=request.text.strip())]
+        lines = [DialogueLine(voice=request.voice, text=request.text.strip(), speaker=request.speaker)]
     else:
         raise HTTPException(status_code=400, detail="Provide either 'dialogues' list or 'text'.")
 
@@ -498,10 +529,17 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
                     used_voices.append(voice_key)
 
                 model_path = models[voice_key]
+                voice_meta = details.get(voice_key, {})
+                num_speakers = int(voice_meta.get("num_speakers", 1) or 1)
+
                 raw_wav = job_dir / f"raw_{idx:04d}.wav"
                 norm_wav = job_dir / f"norm_{idx:04d}.wav"
 
                 cmd = ["piper", "--model", model_path, "--output_file", str(raw_wav)]
+                if line.speaker is not None and num_speakers > 1:
+                    safe_speaker = min(line.speaker, num_speakers - 1)
+                    cmd.extend(["--speaker", str(safe_speaker)])
+
                 proc = subprocess.run(
                     cmd,
                     input=clean_text.encode("utf-8"),
