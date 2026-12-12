@@ -31,6 +31,17 @@ PIPER_TIMEOUT_SECONDS = int(os.getenv("PIPER_TIMEOUT_SECONDS", "60"))
 FFMPEG_TIMEOUT_SECONDS = int(os.getenv("FFMPEG_TIMEOUT_SECONDS", "120"))
 API_KEY = os.getenv("API_KEY", "").strip()
 
+# Friendly aliases for Hindi & English voices
+VOICE_ALIASES: dict[str, str] = {
+    "hindi": "pratham",
+    "hindi_male": "pratham",
+    "hi_male": "pratham",
+    "hindi_female": "priyamvada",
+    "hi_female": "priyamvada",
+    "en_male": "ryan",
+    "en_female": "amy",
+}
+
 render_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
 stop_sweeper = threading.Event()
 
@@ -49,6 +60,14 @@ def discover_models() -> dict[str, str]:
 MODELS: dict[str, str] = discover_models()
 
 
+def resolve_voice_key(requested: str, fallback: str) -> str:
+    raw = requested.strip().lower()
+    mapped = VOICE_ALIASES.get(raw, raw)
+    if mapped in MODELS:
+        return mapped
+    return fallback
+
+
 def safe_remove_path(path: str | Path) -> None:
     try:
         target = Path(path)
@@ -61,6 +80,7 @@ def safe_remove_path(path: str | Path) -> None:
 
 
 def sanitize_spoken_text(raw_text: str) -> str:
+    # Preserves Unicode scripts (including Hindi Devanagari) while removing ASCII control bytes
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", raw_text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:MAX_LINE_CHARS]
@@ -106,8 +126,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Universal Multi-Voice TTS + BGM Microservice",
-    version="5.0.0",
+    title="Universal Multi-Voice (EN + HI) TTS & BGM Microservice",
+    version="5.1.0",
     lifespan=lifespan,
 )
 
@@ -134,8 +154,11 @@ def verify_optional_api_key(
 # Request Schemas (Backward-Compatible + Universal)
 # =========================
 class DialogueLine(BaseModel):
-    voice: str = Field(default="ryan", description="Voice name: 'ryan', 'amy', 'lessac', 'alan', etc.")
-    text: str = Field(..., min_length=1, description="Text to speak")
+    voice: str = Field(
+        default="ryan",
+        description="Voice name: EN ('ryan', 'amy', 'lessac', 'alan') or HI ('pratham', 'priyamvada', 'hindi_male', 'hindi_female')",
+    )
+    text: str = Field(..., min_length=1, description="Text to speak (use Devanagari script for Hindi voices)")
 
 
 class TTSRequest(BaseModel):
@@ -187,6 +210,7 @@ def root():
         "status": "ok",
         "service": "universal-voice-worker",
         "voices": list(MODELS.keys()),
+        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in MODELS},
         "bgm_available": BGM_PATH.exists(),
     }
 
@@ -195,14 +219,18 @@ def root():
 def health_check():
     return {
         "status": "ok",
-        "message": "Multi-Voice & BGM Studio is Ready!",
+        "message": "Multi-Voice (EN + HI) & BGM Studio is Ready!",
         "voices": list(MODELS.keys()),
     }
 
 
 @app.get("/voices")
 def list_voices():
-    return {"voices": list(MODELS.keys()), "bgm_available": BGM_PATH.exists()}
+    return {
+        "voices": list(MODELS.keys()),
+        "aliases": {k: v for k, v in VOICE_ALIASES.items() if v in MODELS},
+        "bgm_available": BGM_PATH.exists(),
+    }
 
 
 @app.post("/generate-audio", dependencies=[Depends(verify_optional_api_key)])
@@ -229,8 +257,15 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
     job_dir = WORK_ROOT / f"job_{session_id}"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    fallback_voice = request.voice.lower() if request.voice.lower() in MODELS else next(iter(MODELS))
-    piper_env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    default_model = next(iter(MODELS))
+    fallback_voice = resolve_voice_key(request.voice, default_model)
+    piper_env = {
+        **os.environ,
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
 
     try:
         with render_semaphore:
@@ -244,10 +279,7 @@ def generate_audio(request: TTSRequest, background_tasks: BackgroundTasks):
                 if not clean_text:
                     continue
 
-                voice_key = line.voice.lower()
-                if voice_key not in MODELS:
-                    voice_key = fallback_voice
-
+                voice_key = resolve_voice_key(line.voice, fallback_voice)
                 model_path = MODELS[voice_key]
                 raw_wav = job_dir / f"raw_{idx:04d}.wav"
                 norm_wav = job_dir / f"norm_{idx:04d}.wav"
