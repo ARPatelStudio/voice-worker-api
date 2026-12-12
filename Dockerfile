@@ -2,10 +2,10 @@
 
 FROM python:3.11-slim
 
-LABEL org.opencontainers.image.title="Universal Multi-Voice English + Hindi Piper TTS & BGM Worker (512MB RAM Optimized)" \
-      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS (EN + HI) + Streaming FFmpeg microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+LABEL org.opencontainers.image.title="Universal Multi-Voice (EN + HI + Regional) Piper TTS & Multi-BGM Worker (512MB RAM Optimized)" \
+      org.opencontainers.image.description="Platform-agnostic FastAPI + Piper TTS + Multi-Track Streaming FFmpeg BGM microservice for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
 
-# Low-RAM, UTF-8 (Devanagari Hindi Safe) & Runtime Defaults (all overridable via platform env vars)
+# Low-RAM, UTF-8 (Indian Scripts Safe) & Runtime Defaults (all overridable via platform env vars)
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONIOENCODING=utf-8 \
@@ -16,7 +16,9 @@ ENV PYTHONUNBUFFERED=1 \
     OPENBLAS_NUM_THREADS=1 \
     PORT=10000 \
     MODELS_DIR=/app/models \
-    BGM_PATH=/app/suspense_bgm.ogg \
+    BGM_DIR=/app/bgm \
+    DEFAULT_BGM_TRACK=suspense \
+    BGM_PATH=/app/bgm/suspense.ogg \
     VOICE_WORK_ROOT=/tmp/voice_worker_jobs \
     MAX_CONCURRENT_JOBS=1 \
     JOB_TTL_SECONDS=1800 \
@@ -39,9 +41,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Prepare plug-and-play directories for voices and BGM tracks
+RUN mkdir -p /app/models /app/bgm
+
 # Download 4 English Piper Voices (Medium ONNX models)
-RUN mkdir -p /app/models && \
-    wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
+RUN wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/ryan.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/amy.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json?download=true" && \
@@ -56,8 +60,9 @@ RUN wget -q --tries=3 --timeout=30 -O /app/models/pratham.onnx "https://huggingf
     wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx?download=true" && \
     wget -q --tries=3 --timeout=30 -O /app/models/priyamvada.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx.json?download=true"
 
-# Royalty-Free Suspense Background Music
-RUN wget -q --tries=3 --timeout=30 -O /app/suspense_bgm.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
+# Default Royalty-Free Suspense Background Music (stored in /app/bgm/)
+# Tip: Add custom bgm/*.mp3 or models/*.onnx in your Git repo — COPY . . below merges them automatically!
+RUN wget -q --tries=3 --timeout=30 -O /app/bgm/suspense.ogg "https://raw.githubusercontent.com/wesnoth/wesnoth/master/data/core/music/suspense.ogg"
 
 # Universal Boot Wrapper (dynamic PORT + optional self-ping + graceful tini shutdown)
 COPY --chmod=755 <<'EOF' /usr/local/bin/universal-entrypoint.sh
@@ -108,7 +113,7 @@ else
 fi
 EOF
 
-# Copy application code & switch to non-root user
+# Copy application code + any custom repo models/ or bgm/ files, then switch to non-root user
 COPY . .
 RUN useradd --create-home --uid 10001 appuser && \
     chown -R appuser:appuser /app
